@@ -1,12 +1,39 @@
 # Tiny-LLM Inference & Serving Platform
 
-The production serving layer around a tiny CPU language model, built in four steps:
+A serving layer around a tiny CPU language model, written as a production-style HTTP service:
 a naive server that falls over → **load once + token streaming** → a **hand-written KV cache**
 (O(n²) → O(n) decoding) → **budgets, admission control and Prometheus metrics**.
 
 The GPT-2 forward pass, attention with the KV cache, sampling and the serving engine are all
 written from scratch in PyTorch. Real `distilgpt2` weights are loaded into it, and a test checks
 its logits against the Hugging Face reference.
+
+## Overview
+
+Serving a language model over HTTP is more than calling `generate()`. Each request needs a memory
+budget, a limit on how many generations run at once, a deadline, a way to stop early when a client
+disconnects, and metrics that show what is happening. This project builds those pieces in steps, and
+measures each step against the naive version it replaces.
+
+## Features
+
+- GPT-2 architecture implemented from scratch (`model.py`), with `distilgpt2` weights loaded into it
+- A preallocated KV cache, with decoding that matches the uncached path token for token
+- Greedy and sampled decoding: temperature, top-k, top-p, repetition penalty and seeds
+- Weights loaded once at start-up, with `/readyz` returning 503 until the model is ready and warm
+- Server-Sent Events token streaming, and a JSON endpoint for non-streaming clients
+- Incremental UTF-8 decoding, so a stream never emits half a character
+- Stop strings with hold-back, so a partial stop string is never sent to the client
+- Budgets: prompt-token limit (413), output-token cap, context-window clamp, and a wall-clock deadline
+  (`finish_reason: timeout`)
+- Admission control: a concurrency limit, a bounded wait queue, and 429/503 responses with `Retry-After`
+- Cancellation when a client disconnects or a stop string is reached
+- Prometheus metrics at `/metrics` for TTFT, time per output token, queue wait, end-to-end latency,
+  in-flight requests, queue depth and KV-cache bytes
+- Settings from `SERVE_*` environment variables
+- A Dockerfile that bakes the weights into the image, and a Compose file that adds Prometheus
+
+## How it works
 
 ```mermaid
 flowchart LR
@@ -70,7 +97,32 @@ llm_generated_tokens_total 768.0
 llm_model_load_seconds 8.58
 ```
 
-## Run it
+## Project structure
+
+```
+src/tinyserve/
+  config.py        Settings (SERVE_* environment variables)
+  model.py         GPT, attention, MLP, load_pretrained (distilgpt2), tiny_random_model
+  kvcache.py       preallocated K/V cache
+  generate.py      sampling (temperature, top-k, top-p, repetition penalty), cached and naive decoding
+  tokenizer.py     Hugging Face tokenizer, byte tokenizer, incremental UTF-8 StreamDecoder
+  engine.py        Engine: budgets, admission control, worker threads, stop strings, cancellation
+  server.py        FastAPI app: /v1/generate, /v1/generate/stream, /v1/model, /healthz, /readyz, /metrics
+  metrics.py       Prometheus metrics
+  naive_server.py  phase-1 baseline server
+bench/
+  bench_kvcache.py O(n²) vs O(n) decoding
+  load_test.py     sequential and concurrent load against either server
+tests/             KV-cache equivalence, sampling, server behaviour, slow GPT-2 reference test
+ops/prometheus.yml Prometheus scrape config for the Compose stack
+Dockerfile         CPU PyTorch image with the weights baked in
+docker-compose.yml the server plus Prometheus
+```
+
+## Getting started
+
+Requirements: Python 3.11 or newer. The CPU build of PyTorch is installed separately from the default
+index, which keeps the install small.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate       # Windows: .venv\Scripts\activate
@@ -88,7 +140,25 @@ python bench/load_test.py --scenario concurrent --clients 16      # admission co
 python bench/load_test.py --url http://127.0.0.1:8001 --scenario concurrent --clients 4 --naive
 ```
 
-`docker compose up --build` starts the server with Prometheus scraping `/metrics` on :9090.
+With Docker, `docker compose up --build` starts the server on port 8000 and Prometheus on port 9090,
+which scrapes `/metrics` every 5 seconds.
+
+## Configuration
+
+Settings are read from `SERVE_*` environment variables (or a `.env` file). The defaults are in
+`src/tinyserve/config.py`:
+
+| Variable | Purpose |
+|---|---|
+| `SERVE_MODEL_NAME` | `distilgpt2`, `gpt2`, or `tiny-random` for tests |
+| `SERVE_MAX_CONCURRENCY` | generations running at once |
+| `SERVE_MAX_QUEUE` | requests allowed to wait for a slot; beyond this, 429 |
+| `SERVE_QUEUE_TIMEOUT_S` | maximum wait for a slot; beyond this, 503 |
+| `SERVE_MAX_PROMPT_TOKENS` | longer prompts are rejected with 413 |
+| `SERVE_MAX_NEW_TOKENS_CAP` | requested `max_new_tokens` is clamped to this |
+| `SERVE_DEFAULT_MAX_NEW_TOKENS` | used when a request does not set `max_new_tokens` |
+| `SERVE_REQUEST_TIMEOUT_S` | wall-clock budget; generation stops with `finish_reason: timeout` |
+| `SERVE_TORCH_THREADS` | torch thread count (`0` lets torch decide) |
 
 ## API
 
@@ -103,18 +173,16 @@ python bench/load_test.py --url http://127.0.0.1:8001 --scenario concurrent --cl
 Request body: `prompt`, `max_new_tokens`, `temperature` (0 = greedy), `top_k`, `top_p`,
 `repetition_penalty`, `seed`, `stop` (up to 4 strings), `use_kv_cache` (set `false` to compare).
 
-## Configuration (`SERVE_*` env vars)
-
-`MODEL_NAME` (`distilgpt2`, `gpt2`, or `tiny-random` for tests), `MAX_CONCURRENCY`, `MAX_QUEUE`,
-`QUEUE_TIMEOUT_S`, `MAX_PROMPT_TOKENS`, `MAX_NEW_TOKENS_CAP`, `DEFAULT_MAX_NEW_TOKENS`,
-`REQUEST_TIMEOUT_S`, `TORCH_THREADS`.
-
-## Tests
+## Testing
 
 ```bash
 pytest            # tiny random model: KV-cache equivalence, sampling, SSE, 413/429/503, timeouts, metrics
 pytest -m slow    # from-scratch GPT-2 vs Hugging Face logits on real distilgpt2 weights
 ```
+
+The default run uses a tiny random model and needs no downloads. The `slow` test downloads
+`distilgpt2`. CI runs `ruff check`, the default test suite, and a short KV-cache benchmark with
+`--model tiny-random`.
 
 ## Design notes
 
@@ -130,3 +198,7 @@ pytest -m slow    # from-scratch GPT-2 vs Hugging Face logits on real distilgpt2
   become a stop string.
 - **Next steps:** continuous batching (iteration-level scheduling across requests), paged KV-cache
   blocks to cut fragmentation, int8 weight quantisation, and speculative decoding.
+
+## License
+
+MIT, as declared in `pyproject.toml`.
