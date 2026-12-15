@@ -1,0 +1,15 @@
+# Server + Prometheus + Grafana-ready metrics.  docker compose up --build
+services:
+  llm:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      SERVE_MAX_CONCURRENCY: "2"
+      SERVE_MAX_QUEUE: "8"
+    deploy:
+      resources:
+        limits: { cpus: "4", memory: 2g }
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    ports: ["9090:9090"]
+    volumes: ["./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
